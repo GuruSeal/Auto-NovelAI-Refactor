@@ -655,6 +655,8 @@ def _build_vibe_data(vibe: dict | None, model: str, encode: bool = True) -> tupl
         return reference_image_multiple, reference_information_extracted_multiple, reference_strength_multiple
     model_vibe_map = {
         "nai-diffusion-5-full": "v5full",
+        # Medium 是 5-full 的固定参数版, 编码互通
+        "nai-diffusion-5-full-medium": "v5full",
         "nai-diffusion-5-curated": "v5curated",
         "nai-diffusion-4-5-full": "v4-5full",
         "nai-diffusion-4-5-curated": "v4-5curated",
@@ -794,6 +796,9 @@ def generate(request: dict, preview: bool = True) -> tuple[list[str], str]:
     _type = "text2image"
     image_list: list[str] = []
     use_reference = any(r.get("enabled") and r.get("path") for r in references) and model in [
+        "nai-diffusion-5-full",
+        "nai-diffusion-5-full-medium",
+        "nai-diffusion-5-curated",
         "nai-diffusion-4-5-full",
         "nai-diffusion-4-5-curated",
     ]
@@ -816,7 +821,8 @@ def generate(request: dict, preview: bool = True) -> tuple[list[str], str]:
         _seed = random.randint(1000000000, 9999999999) if seed == "-1" else int(seed)
 
         # 1. 选择模型函数
-        if use_vibe and model not in _V5_MODELS:
+        # v5 系列同样有 vibe_transfer (reference_image_multiple), 不再排除
+        if use_vibe:
             func = _model_function_map(model, "vibe")
         elif use_reference:
             func = _model_function_map(model, "char")
@@ -929,6 +935,17 @@ def generate(request: dict, preview: bool = True) -> tuple[list[str], str]:
             director_reference_secondary_strength_values=ref_data["secondary_strength_values"] if ref_data else [],
             straight_alpha=True,
         )
+
+        # 角色参考 + 风格迁移同时开: vibe / char 是函数表里两个独立函数, 只挑一个会丢掉
+        # 另一份参数。这里以 vibe 为基础 (它决定 action 与 reference_*), 再把
+        # director_reference_* 补回去 —— 两组字段互不覆盖, 官网 V4.5 / V5 都能一起收。
+        if use_vibe and use_reference and ref_data:
+            params = json_data["parameters"]
+            params["director_reference_images_cached"] = ref_data["images_cached"]
+            params["director_reference_descriptions"] = ref_data["descriptions"]
+            params["director_reference_information_extracted"] = ref_data["information_extracted"]
+            params["director_reference_strength_values"] = ref_data["strength_values"]
+            params["director_reference_secondary_strength_values"] = ref_data["secondary_strength_values"]
 
         # 4.5 留一份"干净"的基础请求给后面 Enhance 用 ——
         # inpaint() 会把 model 换成 xxx-inpainting、action 换成 infill, 并往 parameters 里塞 mask;

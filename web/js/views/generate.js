@@ -2134,7 +2134,7 @@ function setTabVisible(id, visible) {
 function updateVibeVisibility() {
   if (!tabBtns || !tabBtns.vibe || !refList || !vibeList || !C.vibeBundle) return;
   const hasRef = refList.getCount() > 0;
-  const vibeSupported = !isNai5(C.model.get());
+  const vibeSupported = !isNai3(C.model.get());
   if (hasRef) {
     // 复位风格迁移内容 (清空 bundle 与参考图列)
     vibeList.setItems([]);
@@ -2148,8 +2148,9 @@ function updateVibeVisibility() {
 /** 使用 vibe bundle 时隐藏整个"角色参考"选项卡 (不清空内容), 移除文件后恢复显示 */
 function updateRefVisibility() {
   if (!tabBtns || !tabBtns.references || !refSection || !C.vibeBundle) return;
-  const nai45 = isNai45(C.model.get());
-  const show = nai45 && !C.vibeBundle.get();
+  const model = C.model.get();
+  const refSupported = isNai45(model) || isNai5(model);
+  const show = refSupported && !C.vibeBundle.get();
   setTabVisible("references", show);
   refSection.style.display = show ? "" : "none";
 }
@@ -2257,12 +2258,12 @@ async function applyModelChange(initial = false) {
   const charVisible = !nai3;
   setTabVisible("characters", charVisible);
   if (!charVisible) charList.setItems([]);
-  // 角色参考: 仅 v4.5 支持 (v5/v4/v3 均无)
-  const refVisible = nai45;
+  // 角色参考: v4.5 与 v5 系列支持 (v4/v3 无); 后端 v5 走 director_reference_* 同一套字段
+  const refVisible = nai45 || nai5;
   setTabVisible("references", refVisible);
   if (!refVisible) refList.setItems([]);
-  // 风格迁移: v5 不支持 (nai3 用多图列, v4/v4.5 用 bundle)
-  const vibeVisible = !nai5;
+  // 风格迁移: nai3 用多图列, v4/v4.5/v5 用 vibe bundle / 素材库
+  const vibeVisible = !nai3;
   setTabVisible("vibe", vibeVisible);
   if (!vibeVisible) { vibeList.setItems([]); C.vibeBundle.set(""); }
   updateVibeVisibility();

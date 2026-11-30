@@ -69,6 +69,8 @@ _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # 模型 -> bundle/vibe 文件里 encodings 的键名
 MODEL_KEY = {
     "nai-diffusion-5-full": "v5full",
+    # Medium 是 5-full 的固定参数版 (同为 5 系列底模), 编码互通, 复用 v5full
+    "nai-diffusion-5-full-medium": "v5full",
     "nai-diffusion-5-curated": "v5curated",
     "nai-diffusion-4-5-full": "v4-5full",
     "nai-diffusion-4-5-curated": "v4-5curated",
