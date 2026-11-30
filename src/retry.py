@@ -18,6 +18,33 @@ from utils.errors import NovelAIAPIError
 from utils.helpers import StopGeneration, check_stop, sleep_for_cool
 from utils.logger import logger
 
+# 连接层中断的特征 (TLS 握手/读写被打断、连接被重置、代理掐断长连接)。
+# 这类错误与请求内容无关, 换非流式重发通常就能过。
+_CONN_DROP_HINTS = (
+    "SSLError",
+    "SSLEOFError",
+    "EOF occurred",
+    "ConnectionError",
+    "Connection aborted",
+    "Connection reset",
+    "RemoteDisconnected",
+    "ChunkedEncodingError",
+    "IncompleteRead",
+    "ProtocolError",
+    "ProxyError",
+    "ReadTimeout",
+)
+
+
+def _is_conn_drop(exc: Exception) -> bool:
+    """是不是连接层中断 (而不是 4xx/5xx 这种"服务端明确答复")。
+
+    流式 SSE 是一条从出图到结束都不放的长连接, 本地代理/中间设备最容易在这里
+    掐断: 表现为 `SSLEOFError: EOF occurred in violation of protocol`。
+    """
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(h.lower() in text for h in _CONN_DROP_HINTS)
+
 
 def generate_with_retry(
     generator: Any,
@@ -31,6 +58,7 @@ def generate_with_retry(
 
     log_scope 只影响失败时的 debug 日志前缀 (生图 / 导演工具分别区分)。
     on_frame 透传给 generator.generate(): 有它才走流式, 每步回调一次预览帧。
+    流式连接被中断时, 后续重试自动降级为非流式 (牺牲过程预览, 保住出图)。
     """
     retries = 0
     while True:
@@ -53,6 +81,11 @@ def generate_with_retry(
                     raise StopGeneration("已停止生成")
                 sleep_for_cool(5)
                 continue
+            # 流式长连接被代理/中间设备掐断 (SSLEOFError 之类): 与请求内容无关,
+            # 从这次重试起改走非流式端点 —— 少掉过程预览, 但能真出图。
+            if on_frame is not None and _is_conn_drop(e):
+                logger.warning(f"[{desc}] 流式连接中断, 本次起改为非流式重试: {type(e).__name__}")
+                on_frame = None
             retries += 1
             if retries > max_retries:
                 logger.error(f"[{desc}] 重试 {max_retries} 次仍失败, 跳过该图片: {e}")
