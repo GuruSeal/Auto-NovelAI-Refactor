@@ -14,9 +14,10 @@ let rotationIdx = 0;
 let rotationTimer = null;
 let popoverEl = null;
 let pidBadge = null;
-let bgState = { single: null, folder: null, interval: 120, api: false, apiSource: "bing", art: null };
+/** 背景自动切换默认间隔: 5 分钟 (秒) */
+export const DEFAULT_INTERVAL_SEC = 300;
 
-export const DEFAULT_INTERVAL_SEC = 120;
+let bgState = { single: null, folder: null, interval: DEFAULT_INTERVAL_SEC, api: false, apiSource: "bing", art: null };
 
 function savedInterval() {
   return Number.isFinite(bgState.interval) && bgState.interval >= 10 ? bgState.interval : DEFAULT_INTERVAL_SEC;
@@ -93,9 +94,9 @@ async function loadState() {
     if (res.art && res.art.pid) bgState.art = res.art;
     if (res && Array.isArray(res.folder) && res.folder.length) bgState.folder = res.folder;
     if (res && Number.isFinite(res.interval) && res.interval >= 3) bgState.interval = res.interval;
-    // 旧默认 90 秒迁移到新默认 120 秒
-    if (bgState.interval === 90) {
-      bgState.interval = 120;
+    // 历史默认 90 / 120 秒迁移到新默认 300 秒 (5 分钟)
+    if (bgState.interval === 90 || bgState.interval === 120) {
+      bgState.interval = DEFAULT_INTERVAL_SEC;
       saveState();
     }
 
@@ -205,7 +206,7 @@ async function fetchApiWallpaper({ silent = false } = {}) {
 
 // ---------------- 顶部按钮 + 弹层 ----------------
 
-/** 右上角 PID 徽标: 当前背景来自 Lolicon/Pixiv 时展示, 点击打开作品页 */
+/** 右上角 PID 徽标: 当前背景来自 Pixiv (Lolicon/Nekos.best) 时展示, 点击打开作品页 */
 function updatePidBadge() {
   if (!pidBadge) return;
   const art = bgState.art;
@@ -368,11 +369,11 @@ function getPopover() {
     toast("背景已切换为单张图片 🖼️", "success");
   }
 
-  // ---- 在线: 两个来源选项 (Bing 每日精选 / Lolicon 动漫), 后端代理下载 ----
+  // ---- 在线: 两个来源选项 (Bing 每日精选 / 动漫壁纸), 后端代理下载 ----
   const apiBox = el("div", { class: "field" }, [el("label", { text: "🌐 图片来源" })]);
   const srcGroup = el("div", { class: "opt-group bg-api-src" }, [
     el("label", { class: "opt-item" + (bgState.apiSource !== "acg" ? " selected" : ""), text: "Bing 每日精选", "data-src": "bing" }),
-    el("label", { class: "opt-item" + (bgState.apiSource === "acg" ? " selected" : ""), text: "Lolicon 动漫", "data-src": "acg" }),
+    el("label", { class: "opt-item" + (bgState.apiSource === "acg" ? " selected" : ""), text: "动漫壁纸", title: "Nekos.best → Nekos API → Lolicon", "data-src": "acg" }),
   ]);
   srcGroup.addEventListener("click", (e) => {
     const item = e.target instanceof Element ? e.target.closest(".opt-item") : null;
@@ -487,7 +488,7 @@ function refreshPopoverState(pop) {
   const singleName = pop.querySelector(".file-chip");
   const folderInfo = pop.querySelector(".bg-folder-info");
   const apiInfo = pop.querySelector(".bg-api-info");
-  const srcName = bgState.apiSource === "acg" ? "Lolicon 动漫" : "Bing 每日精选";
+  const srcName = bgState.apiSource === "acg" ? "动漫壁纸" : "Bing 每日精选";
   if (singleName) {
     singleName.textContent = bgState.single ? bgState.single.split("/").pop() : "未设置";
     singleName.title = bgState.single || "";

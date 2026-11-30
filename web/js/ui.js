@@ -47,15 +47,22 @@ export function clear(node) {
  * 创建 "Wildcards" 打开按钮 (点击弹出几乎全屏的 Wildcards 编辑窗口)。
  * 点击行为由 wildcardsModal.js 的全局事件委托统一处理, 此处只携带目标信息。
  * @param {HTMLElement} target 关联的提示词输入框 (textarea/input)
- * @param {object} opts { title: 弹窗中显示的输入框名称, text: 按钮文字 (默认只显示 🃏 图标, 适合小输入框) }
+ * @param {object} opts { title: 弹窗中显示的输入框名称, text: 按钮文字 (默认只显示 🃏 图标, 适合小输入框),
+ *                        icon: 带文字时的图标 (与文字分两层, 头部太窄时由 CSS 只收起文字) }
  */
-export function wildcardsButton(target, { title = "提示词", text = "" } = {}) {
-  const btn = el("button", {
-    class: text ? "wc-open-btn wc-text-btn mini-btn" : "wc-open-btn wc-icon-btn",
-    type: "button",
-    title: "Wildcards: 打开全屏编辑窗口",
-    text: text || "🃏",
-  });
+export function wildcardsButton(target, { title = "提示词", text = "", icon = "🃏" } = {}) {
+  const btn = text
+    ? el(
+        "button",
+        { class: "wc-open-btn wc-text-btn mini-btn", type: "button", title: "Wildcards: 打开全屏编辑窗口" },
+        [el("span", { class: "mini-ico", text: icon }), el("span", { class: "mini-lbl", text: text })],
+      )
+    : el("button", {
+        class: "wc-open-btn wc-icon-btn",
+        type: "button",
+        title: "Wildcards: 打开全屏编辑窗口",
+        text: "🃏",
+      });
   btn._wcTarget = target;
   btn._wcTitle = title;
   return btn;
@@ -293,14 +300,40 @@ function observeAutosize(el, fn) {
   _autosizeObserver.observe(el);
 }
 
-export function edgeScroll(scrollEl) {
-  const wrap = el("div", { class: "edge-scroll" });
+/**
+ * 横向滚动轨道: 轨道两端悬浮渐隐箭头 (悬停自动滚 / 点击翻页 / 到边自动隐藏)。
+ *
+ * @param {HTMLElement} scrollEl 要横向滚动的元素 (会吞掉 overflow, 变成 nowrap 轨道)
+ * @param {{label?: string|HTMLElement, wrap?: boolean}} opts
+ *   label: 放在轨道**左侧固定**的前缀标签 (如 "分类" 两个字的栏名; 要带 emoji 也行)。
+ *   不传时与旧版完全一致; 传了则整体包进 .edge-scroll-row, 标签不随内容滚动 ——
+ *   否则像 .wc-types::before 那种轨道内伪元素前缀, 一滚动就跟着跑了。
+ *   wrap: 内容多时向下折行而不是横向滚动 (分类页签用), 此时不生成左右翻页箭头。
+ * @returns 包裹层 (调用方 append 它, 而不是 append scrollEl)
+ */
+export function edgeScroll(scrollEl, opts = {}) {
+  const wrap = el("div", { class: opts.label ? "edge-scroll-row" : "edge-scroll" });
   if (scrollEl.parentNode) scrollEl.parentNode.insertBefore(wrap, scrollEl);
-  wrap.appendChild(scrollEl);
+  if (opts.label) {
+    // 前缀标签: 固定在左, flex-shrink:0, 不参与滚动
+    const lab = typeof opts.label === "string"
+      ? el("span", { class: "edge-scroll-label", text: opts.label })
+      : opts.label;
+    wrap.append(lab);
+  }
+  const inner = el("div", { class: "edge-scroll" });
+  inner.appendChild(scrollEl);
+  wrap.append(inner);
   scrollEl.classList.add("edge-scroll-track");
+  // 换行模式: 分类一多就折到下一行, 不做横向滚动 —— 没有滚动也就不需要翻页箭头
+  if (opts.wrap) {
+    wrap.classList.add("edge-scroll-row-wrap");
+    scrollEl.classList.add("edge-scroll-wrap");
+    return wrap;
+  }
   const left = el("button", { class: "edge-btn edge-left", type: "button", html: "‹", title: "向左滚动" });
   const right = el("button", { class: "edge-btn edge-right", type: "button", html: "›", title: "向右滚动" });
-  wrap.append(left, right);
+  inner.append(left, right);
 
   let hoverRaf = null;
   const speed = 7;
@@ -454,6 +487,39 @@ export function choiceDialog(title, message, choices) {
     overlay.addEventListener("click", (e) => { if (e.target === overlay) done(null); });
     document.addEventListener("keydown", onKey);
     document.body.append(overlay);
+  });
+}
+
+/** 文本输入对话框: 返回输入值 (取消/空开时 null)。
+ *  用在“重命名”这类只需要一个字符串的场景。 */
+export function inputDialog(title, value = "", { placeholder = "", multiline = false } = {}) {
+  return new Promise((resolve) => {
+    const overlay = el("div", {
+      style: "position:fixed;inset:0;background:rgba(0,0,0,0.45);z-index:5200;display:flex;align-items:center;justify-content:center;",
+    });
+    const input = multiline
+      ? el("textarea", { rows: 4, placeholder })
+      : el("input", { type: "text", placeholder });
+    input.value = value || "";
+    input.style.width = "100%";
+    const done = (v) => { document.removeEventListener("keydown", onKey); overlay.remove(); resolve(v); };
+    const onKey = (e) => {
+      if (e.key === "Escape") done(null);
+      if (e.key === "Enter" && !multiline) { e.preventDefault(); done(input.value.trim() || null); }
+    };
+    const box = el("div", { class: "card dialog-solid", style: "width:360px;animation:pop-in 0.2s ease;" }, [
+      el("div", { class: "card-title", text: title || "" }),
+      el("div", { class: "field" }, [input]),
+      el("div", { style: "display:flex;gap:10px;justify-content:flex-end;margin-top:12px;" }, [
+        el("button", { class: "btn btn-sm", text: "取消", onclick: () => done(null) }),
+        el("button", { class: "btn btn-sm btn-primary", text: "确定", onclick: () => done(input.value.trim() || null) }),
+      ]),
+    ]);
+    overlay.append(box);
+    overlay.addEventListener("click", (e) => { if (e.target === overlay) done(null); });
+    document.addEventListener("keydown", onKey);
+    document.body.append(overlay);
+    setTimeout(() => { input.focus(); input.select?.(); }, 30);
   });
 }
 
@@ -634,138 +700,153 @@ export function fileDropZone({ label = null, placeholder = "点击选择或拖�
 }
 
 
-// ---------------- 提示词自动补全 (插入时补逗号) ----------------
+// ---------------- 提示词自动补全 (按光标位置替换当前标签) ----------------
 
-let _suggestFmtPref = null; // null=未读取, undefined=读取中, true/false=已确定的开关值
+/** 标签边界: 起点遇到的字符 (逗号/换行/开括号/权重冒号) 与终点遇到的字符 */
+const TAG_START_BREAK = /[,，\n([{<:]/;
+const TAG_END_BREAK = /[,，\n)\]}>:]/;
 
-/** 预取「补全时是否格式化」开关 (设置页保存后调用本函数刷新缓存)。
- *  未取到设置时按 true 处理, 保持旧行为。 */
-export function refreshSuggestFormatPref() {
-  _suggestFmtPref = undefined;
-  import("./api.js")
-    .then(({ get }) => get("/api/settings"))
-    .then((s) => { _suggestFmtPref = s?.suggest_format !== false; })
-    .catch(() => { _suggestFmtPref = true; });
-}
-
-/** 当前「补全时格式化」开关值; 缓存未就绪时同步返回 true (默认格式化) */
-export function suggestFormatEnabled() {
-  if (_suggestFmtPref === null) refreshSuggestFormatPref();
-  return _suggestFmtPref === undefined || _suggestFmtPref === null ? true : _suggestFmtPref;
-}
-
-/** 计算「光标所在的当前词」区间 [start, end)。以逗号/换行为分隔:
- *  从光标向左找最近分隔符, 再跳过前导空格得 start; 向右找最近分隔符得 end。
- *  光标停在标签中间也能识别出完整当前词 —— 旧实现取「全文最后一段」, 光标不在
- *  末尾时关键词会带上后半截文本, 后端匹配不到, 列表就此不弹。
- *  注意 start 必须落在词的首字符上 (不含前导空格), 否则拼给后端的 keyword
- *  会带空格, " blue" 经 replace(" ","_") 变成 "_blue", 匹配必然失败。 */
-function wordRangeAt(textarea) {
-  const value = textarea.value;
-  let pos = textarea.selectionStart ?? value.length;
-  if (textarea.selectionEnd != null && textarea.selectionEnd > pos) pos = textarea.selectionEnd; // 有选区时以右边界为准
-  const isSep = (ch) => ch === "," || ch === "\n" || ch === "\r" || ch === "，";
-  const isBlank = (ch) => ch === " " || ch === "\t";
-  let start = pos;
-  while (start > 0 && !isSep(value[start - 1])) start--;
-  while (start < pos && isBlank(value[start])) start++; // 跳过前导空格/制表符
-  let end = pos;
-  while (end < value.length && !isSep(value[end])) end++;
-  while (end > start && isBlank(value[end - 1])) end--; // 尾部空白不算词的一部分
-  return { start, end, kw: value.slice(start, pos) };
-}
-
-/** 行内格式化: 整理逗号与多余空格, 与后端 format_str 的 _clean_line 保持同一套规则。
- *  只在"一行"内整理, 绝不跨行 —— 换行是用户手动分的组, 必须原样保留。 */
-function cleanLine(line) {
-  return String(line)
-    .replace(/[,\s]*,[,\s]*/g, ", ") // 逗号两侧的空白/重复逗号归一为 ", "
-    .replace(/[ \t]+/g, " ") // 连续空格/制表符压成一个
-    .trim();
-}
-
-/** 按行格式化整段文本, 同时保留每一行的换行符 (数量与位置都不变)。
- *  与后端 format_str 等价 (逐行 _clean_line); patch = { start, end, text } 表示
- *  整理之前先把 [start, end) 换成 text。返回 { value, caret }。
+/**
+ * 以光标为准取出"当前正在输入的标签"。
+ *   start   = 光标左侧最近的分隔符之后 (跳过前导空白)
+ *   end     = 光标右侧最近的分隔符之前
+ *   keyword = [start, 光标) —— 只用光标左侧做查询, 光标停在词中间也不会把后半截算进去
+ * 有选区时直接返回选区 (整段替换)。
  *
- *  光标定位: cleanLine 会 trim 行首尾空白, 替换点的列号必然偏移, 硬算容易错。
- *  改为在整理后的那一行里 indexOf(text) 找回替换词, 直接落在它末尾 —— 
- *  简单且对 trim 免疫 (替换词是刚插进去的标签, 不会与行内其它内容重复到找错)。
+ * 分隔符按"标签"语义取: 逗号(半/全角)、换行、括号、尖括号、权重冒号。
+ * 显式导出供回归脚本直接测 (纯函数, 不碰 DOM 事件)。
  */
-function formatKeepingLines(value, patch = null) {
-  const text = patch ? value.slice(0, patch.start) + patch.text + value.slice(patch.end) : value;
-  const lines = text.split("\n"); // 换行符个数 = lines.length - 1, join("\n") 原样还原
-  const cleaned = lines.map(cleanLine);
-  const result = cleaned.join("\n");
-  let caret = result.length;
-  if (patch) {
-    const lineIdx = (text.slice(0, patch.start).match(/\n/g) || []).length;
-    const target = cleaned[lineIdx] ?? "";
-    // 在整理后的该行里找回替换词, 光标落在其后; 找不到就退化到行尾
-    let col = target.indexOf(patch.text);
-    col = col < 0 ? target.length : col + patch.text.length;
-    let offset = 0;
-    for (let i = 0; i < lineIdx; i++) offset += cleaned[i].length + 1;
-    caret = offset + col;
+export function keywordRange(el) {
+  const value = el.value ?? "";
+  const caret = typeof el.selectionStart === "number" ? el.selectionStart : value.length;
+  const selEnd = typeof el.selectionEnd === "number" ? el.selectionEnd : caret;
+  if (selEnd > caret) {
+    return { start: caret, end: selEnd, keyword: value.slice(caret, selEnd).trim(), selected: true };
   }
-  return { value: result, caret };
+  let start = caret;
+  while (start > 0 && !TAG_START_BREAK.test(value[start - 1])) start--;
+  while (start < caret && /\s/.test(value[start])) start++;
+  let end = caret;
+  while (end < value.length && !TAG_END_BREAK.test(value[end])) end++;
+  return { start, end, keyword: value.slice(start, caret).trim(), selected: false };
 }
 
-/** 把当前词区间 [start, end) 换成 suggestion。
- *  pad=true (开启格式化): 按行整理整段 (换行符与位置都不动), 行内多余空格/逗号归一。
- *  pad=false (关闭格式化): 只替换当前词区间, 一个字符都不多改。 */
-function replaceWord(textarea, start, end, suggestion, { pad = true } = {}) {
-  if (pad) {
-    const { value, caret } = formatKeepingLines(textarea.value, { start, end, text: suggestion });
-    textarea.value = value;
-    try { textarea.setSelectionRange(caret, caret); } catch { /* 只读/隐藏时忽略 */ }
-    textarea.dispatchEvent(new Event("input"));
-    return;
-  }
-  const value = textarea.value;
+/** 右邻已是分隔符/收尾括号: 不用再补逗号 */
+const NO_SEP_AFTER = /^\s*[,，\n)\]}>:]/;
+/** 左邻是开括号或权重冒号: 光标在结构内部 (如 "((best|:1.2))"), 也不能乱加逗号 */
+const NO_SEP_BEFORE = /[(（[\[{<:]\s*$/;
+
+export function insertSuggestion(el, suggestion, opts = {}) {
+  const tag = String(suggestion || "").split(",")[0].trim();
+  if (!tag) return;
+  const value = el.value ?? "";
+  const { start, end, selected } = keywordRange(el);
   const before = value.slice(0, start);
   const after = value.slice(end);
-  const addSep = after === "";
-  textarea.value = before + suggestion + (addSep ? ", " : "") + after;
-  const caret = before.length + suggestion.length + (addSep ? 2 : 0);
-  try { textarea.setSelectionRange(caret, caret); } catch { /* 只读/隐藏时忽略 */ }
-  textarea.dispatchEvent(new Event("input"));
+  let sep = "";
+  // 单标签输入框传 comma: false (如双击编辑某个标签), 否则补 ", " 方便继续输入
+  if (opts.comma !== false && !selected) {
+    if (!after) sep = NO_SEP_BEFORE.test(before) ? "" : ", ";   // 文末: 补逗号 (权重内部除外)
+    else if (!NO_SEP_AFTER.test(after) && !NO_SEP_BEFORE.test(before)) sep = ", ";
+  }
+  el.value = before + tag + sep + after;
+  const caret = start + tag.length + sep.length;
+  try { el.setSelectionRange(caret, caret); } catch { /* 少数控件不支持选区 */ }
+  // 标记这次 input 来自"选择候选": 补全自己不要再立刻查一轮 (否则选完又弹出来)
+  el.dataset.suggestSkip = "1";
+  el.dispatchEvent(new Event("input"));
 }
 
-function insertSuggestion(textarea, suggestion) {
-  const tag = String(suggestion).split(",")[0];
-  const range = wordRangeAt(textarea);
-  // 光标停在分隔符上时当前词为空: 此时绝不能替换 —— range.end 会指向下一个词,
-  // 盲目替换等于把用户后面那个标签整个吞掉。直接不动作, 交给调用方收尾。
-  if (!range.kw.trim()) return;
-  // 两种档位都只替换当前词区间 (不重排整行), 差别仅在是否补收尾逗号
-  replaceWord(textarea, range.start, range.end, tag, { pad: suggestFormatEnabled() });
+/**
+ * 计算光标在视口中的坐标 (textarea 没有原生 API)。
+ * 用一个和输入框同字体/同内边距/同宽度的隐藏镜像 div 摆出光标前的文本,
+ * 量出插入符相对镜像的位置, 再换算成视口坐标 (含滚动偏移)。
+ * @returns {{x: number, y: number, lineH: number}}
+ */
+export function caretPoint(el) {
+  const cs = getComputedStyle(el);
+  const rect = el.getBoundingClientRect();
+  const mirror = document.createElement("div");
+  const st = mirror.style;
+  st.position = "fixed";
+  st.top = "0";
+  st.left = "0";
+  st.visibility = "hidden";
+  st.pointerEvents = "none";
+  st.zIndex = "-1";
+  st.border = "0";
+  st.boxSizing = "border-box";
+  st.width = (el.clientWidth || rect.width) + "px";
+  st.overflow = "hidden";
+  st.whiteSpace = el.tagName === "TEXTAREA" ? "pre-wrap" : "pre";
+  for (const p of [
+    "fontFamily", "fontSize", "fontWeight", "fontStyle", "letterSpacing",
+    "lineHeight", "textTransform", "textIndent", "tabSize", "direction",
+    "wordBreak", "overflowWrap",
+    "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
+  ]) st[p] = cs[p];
+  const caret = typeof el.selectionStart === "number" ? el.selectionStart : (el.value || "").length;
+  mirror.textContent = (el.value || "").slice(0, caret);
+  const marker = document.createElement("span");
+  marker.textContent = "\u200b";   // 零宽空格: 只用来占出插入符的位置
+  mirror.append(marker);
+  document.body.append(mirror);
+  const lineH = parseFloat(cs.lineHeight) || marker.offsetHeight || 20;
+  const x = rect.left + (el.clientLeft || 0) + marker.offsetLeft - (el.scrollLeft || 0);
+  const y = rect.top + (el.clientTop || 0) + marker.offsetTop - (el.scrollTop || 0);
+  mirror.remove();
+  return { x, y, lineH };
 }
 
 /** 为提示词输入框接入 /api/suggest 自动补全 (TAB 快速插入, ↑/↓ 切换, Enter 确认, Esc 关闭)。
  *  支持 标签 / 别名 / 中文翻译 三种方式匹配, 结果带 Danbooru 分类着色、匹配高亮与热度。
+ *  补全按**光标位置**工作: 光标停在任意位置 (多行中的某一行 / 某行中间) 都只替换当前标签,
+ *  其余文本原样保留。
  *  opts.portal: 传入一个定位根元素 (如全屏弹窗的 overlay) 时, 补全列表挂到该根节点并用
- *  fixed 定位, 避免被输入框所在的 overflow 裁剪容器 (如标签块视图) 挡住。 */
+ *  fixed 定位, 避免被输入框所在的 overflow 裁剪容器 (如标签块视图) 挡住。
+ *  opts.caret: 是否跟随光标。textarea 默认跟随; 单行 input 默认贴在输入框下方
+ *  (传 true 可强制跟随, 传 false 可关闭)。
+ *  opts.comma: false 时不自动补 ", " (单标签输入框用)。 */
 export function wireAutocomplete(textarea, wrap, opts = {}) {
-  if (_suggestFmtPref === null) refreshSuggestFormatPref(); // 首次接入时预取「补全时格式化」开关
   const portalRoot = opts.portal || null;
-  const list = el("div", { class: "suggest-list hidden" + (portalRoot ? " suggest-portal" : "") });
-  if (!portalRoot) { list.style.left = "0"; list.style.right = "0"; }
+  // 跟随光标需要 fixed 定位; textarea (提示词框) 默认跟随, 单行 input 保持旧行为
+  const follow = opts.caret ?? textarea.tagName === "TEXTAREA";
+  const fixed = Boolean(portalRoot) || follow;
+  const list = el("div", { class: "suggest-list hidden" + (fixed ? " suggest-portal" : "") });
+  if (!fixed) { list.style.left = "0"; list.style.right = "0"; }
   (portalRoot || wrap).append(list);
   let items = [];
   let active = -1;
+  let lastKeyword = "";   // 当前列表对应的查询词 (光标移动后据此判断是否过期)
+  let composing = false;  // 中文输入法组合中 (拼音未上屏) 不查询/不插入; 上屏由 compositionend 补查
 
-  /** portal 模式: 按输入框视口位置放置下拉 (下方放不下时向上弹) */
+  /** 放置下拉: 跟随光标时贴着插入符下方 (放不下就往上弹), 并夹在视口内 */
   function place() {
-    if (!portalRoot) return;
-    const r = textarea.getBoundingClientRect();
-    list.style.left = Math.round(r.left) + "px";
-    list.style.top = Math.round(r.bottom + 4) + "px";
-    list.style.width = Math.max(Math.round(r.width), 360) + "px";
+    if (!fixed) return;   // 非跟随模式: CSS 已经把列表贴在输入框下方
+    const { x, y, lineH } = caretPoint(textarea);
+    const width = Math.max(Math.round(textarea.getBoundingClientRect().width), 360);
     const h = list.offsetHeight;
-    if (r.bottom + 4 + h > window.innerHeight - 8 && r.top - h - 4 > 0) {
-      list.style.top = Math.round(r.top - h - 4) + "px";
-    }
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    list.style.width = width + "px";
+    const left = Math.min(Math.max(x, 8), Math.max(8, vw - width - 8));
+    let top = y + lineH + 4;
+    if (top + h > vh - 8 && y - h - 4 > 8) top = y - h - 4;   // 下方放不下就翻到光标上方
+    list.style.left = Math.round(left) + "px";
+    list.style.top = Math.round(top) + "px";
+  }
+  if (fixed) {
+    // 页面/容器滚动、窗口缩放时重算位置 (输入框被移出 DOM 后顺手摘掉监听, 不留常驻回调)
+    const followViewport = () => {
+      if (!textarea.isConnected) {
+        window.removeEventListener("scroll", followViewport, true);
+        window.removeEventListener("resize", followViewport);
+        return;
+      }
+      if (!list.classList.contains("hidden")) place();
+    };
+    window.addEventListener("scroll", followViewport, true);
+    window.addEventListener("resize", followViewport);
   }
   if (portalRoot) {
     // 输入框所在容器滚动时同步位置 (capture 捕获内部滚动); 监听挂在 portal 根上, 随弹窗销毁
@@ -774,7 +855,12 @@ export function wireAutocomplete(textarea, wrap, opts = {}) {
     }, true);
   }
 
-  function hide() { list.classList.add("hidden"); active = -1; }
+  function hide() {
+    list.classList.add("hidden");
+    active = -1;
+    lastKeyword = "";
+    delete textarea.dataset.suggestOpen;   // 宿主 (标签编辑框等) 据此判断 Enter 该给谁
+  }
   function setActive(i) {
     active = i;
     $$(".suggest-item", list).forEach((it, idx) => it.classList.toggle("active", idx === i));
@@ -801,6 +887,7 @@ export function wireAutocomplete(textarea, wrap, opts = {}) {
   function renderItems(results, kw) {
     items = results;
     active = -1;
+    lastKeyword = kw || "";
     clear(list);
     results.forEach((it, i) => {
       const item = el("div", { class: `suggest-item cat-${it.category ?? 0}`, title: it.zh ? `${it.tag} · ${it.zh}` : it.tag }, [
@@ -812,7 +899,7 @@ export function wireAutocomplete(textarea, wrap, opts = {}) {
       ]);
       item.addEventListener("mousedown", (e) => {
         e.preventDefault();
-        insertSuggestion(textarea, it.tag);
+        insertSuggestion(textarea, it.tag, opts);
         hide();
       });
       item.addEventListener("mousemove", () => setActive(i));
@@ -820,38 +907,41 @@ export function wireAutocomplete(textarea, wrap, opts = {}) {
     });
     if (results.length) {
       list.classList.remove("hidden");
+      textarea.dataset.suggestOpen = "1";
       place();
     }
   }
   function insertActive() {
     if (active < 0) active = 0;
     const it = items[active];
-    if (it) { insertSuggestion(textarea, it.tag); hide(); }
+    if (it) { insertSuggestion(textarea, it.tag, opts); hide(); }
   }
 
   // 每个输入框独立计时器: 共享计时器会被其它输入框的 input 事件清除,
   // 导致补全列表不出现或在他处自发弹出
   let suggestTimer = null;
   let suggestCtl = null; // 进行中的 /api/suggest: 新输入进来即取消旧请求 (慢响应后到不许覆盖新结果)
-  textarea.addEventListener("input", () => {
+
+  /** 取消还没执行的防抖查询与进行中的旧请求 (新输入 / 收起列表时用, 免得过期结果回填) */
+  function cancelSuggest() {
     clearTimeout(suggestTimer);
     if (suggestCtl) { suggestCtl.abort(); suggestCtl = null; }
+  }
+
+  /** 按光标处的当前标签安排一次补全查询 (400ms 防抖, 同一输入框只保留最后一次) */
+  function scheduleSuggest() {
+    cancelSuggest();
     suggestTimer = setTimeout(async () => {
       // 焦点已不在本输入框时不弹出, 避免干扰其它参数操作
       if (document.activeElement !== textarea) { hide(); return; }
-      const r = wordRangeAt(textarea);
-      const kw = r.kw.trim();
-      // 光标正好停在分隔符上 (当前词为空) 不弹: 用户多半是在换行/分隔, 不是要补全
+      const kw = keywordRange(textarea).keyword;
       if (!kw) { hide(); return; }
-      // 后端按逗号切最后一段取词, 这里把「光标前的当前词」拼成它期望的形式:
-      // 前面所有标签原样保留, 末段换成当前词 —— 光标在任意位置都能命中
-      const head = textarea.value.slice(0, r.start);
-      const text = head + kw;
       const ctl = new AbortController();
       suggestCtl = ctl;
       try {
         const { post } = await import("./api.js");
-        const res = await post("/api/suggest", { text }, { signal: ctl.signal });
+        // 只传光标处的查询词: 后端不必再猜"末尾那段" (多行 / 光标在中间时那样猜是错的)
+        const res = await post("/api/suggest", { keyword: kw }, { signal: ctl.signal });
         if (ctl.signal.aborted) return; // 等待期间已有更新的输入: 丢弃本次过期结果
         if (!res.items?.length) { hide(); return; }
         renderItems(res.items, res.keyword || kw);
@@ -861,45 +951,69 @@ export function wireAutocomplete(textarea, wrap, opts = {}) {
         if (suggestCtl === ctl) suggestCtl = null;
       }
     }, 400); // 防抖 400ms: 补全不需要 250ms 那么跟手, 也减少后端查询次数
-  });
+  }
 
-  // 光标移动 (点击/方向键/Home/End) 后重新判定当前词: 词变了就按新位置重查一次,
-  // 保证「点回去改中间那个标签」也会立即弹出补全
-  let lastKey = "";
-  const recheckOnCaret = () => {
-    if (document.activeElement !== textarea) return;
-    const kw = wordRangeAt(textarea).kw.trim();
-    if (kw === lastKey) return;
-    lastKey = kw;
-    if (!kw) { hide(); return; }
-    textarea.dispatchEvent(new Event("input"));
-  };
-  textarea.addEventListener("keyup", (e) => {
-    if (["ArrowLeft", "ArrowRight", "Home", "End", "ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(e.key)) recheckOnCaret();
+  // 输入法组合 (拼音还没选字) 期间不查询: 半成品拼音没有检索意义。
+  // 但 Chromium/Edge 有两个已知行为 (w3c/uievents#394、#202), 不能只靠 input + isComposing 判断:
+  //   1. 中文上屏那一下的 input 事件, isComposing 依然是 true (组合中输入事件全是 true);
+  //   2. compositionend 在这个"上屏 input"之后才触发。
+  // 于是只监听 input 时中文永远不会查 —— 粘贴不经过组合, 所以粘贴同样的中文反而正常。
+  // 组合结束 = 文本已最终上屏, 这里补一次查询; 浏览器若随后又补发 input, 防抖会合并成一次。
+  let valueBeforeComposition = "";
+  textarea.addEventListener("compositionstart", () => {
+    composing = true;
+    valueBeforeComposition = textarea.value;
   });
-  textarea.addEventListener("click", recheckOnCaret);
+  textarea.addEventListener("compositionend", () => {
+    composing = false;
+    if (textarea.value === valueBeforeComposition) return;   // 只是取消组合 (Esc): 文本没变, 不用重查
+    scheduleSuggest();
+  });
+  textarea.addEventListener("input", () => {
+    if (textarea.dataset.suggestSkip) { delete textarea.dataset.suggestSkip; cancelSuggest(); hide(); return; }
+    if (composing) { cancelSuggest(); hide(); return; }   // 组合中不查; 不看 e.isComposing, 原因见上
+    scheduleSuggest();
+  });
 
   textarea.addEventListener("blur", () => setTimeout(hide, 200));
 
-  // 键盘: TAB 快速插入 tag, ↑/↓ 切换候选, Enter 确认, Esc 关闭
-  textarea.addEventListener("keydown", (e) => {
+  // 光标移到别的标签上 (点鼠标 / 左右方向键 / Home End) 时旧列表就不对了, 直接收起
+  function syncCaret() {
     if (list.classList.contains("hidden")) return;
+    const kw = keywordRange(textarea).keyword;
+    if (!kw || kw !== lastKeyword) hide();
+  }
+  textarea.addEventListener("click", syncCaret);
+  textarea.addEventListener("keyup", (e) => {
+    if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Enter" || e.key === "Tab" || e.key === "Escape") return;
+    syncCaret();
+  });
+
+  // 键盘: TAB 快速插入 tag, ↑/↓ 切换候选, Enter 确认, Esc 关闭。
+  // 被补全消费掉的按键不再传给宿主 (如标签编辑框的 Enter 提交 / Esc 取消),
+  // 否则会"边提交边插入"或直接把编辑态取消掉。
+  textarea.addEventListener("keydown", (e) => {
+    if (list.classList.contains("hidden") || e.isComposing) return;
+    const consume = () => { e.preventDefault(); e.stopImmediatePropagation(); };
     if (e.key === "Tab") {
-      e.preventDefault();
+      consume();
       insertActive();
     } else if (e.key === "ArrowDown") {
-      e.preventDefault();
+      consume();
       setActive(active + 1 < items.length ? active + 1 : 0);
     } else if (e.key === "ArrowUp") {
-      e.preventDefault();
+      consume();
       setActive(active - 1 >= 0 ? active - 1 : items.length - 1);
     } else if (e.key === "Enter") {
-      e.preventDefault();
+      consume();
       insertActive();
     } else if (e.key === "Escape") {
+      e.stopImmediatePropagation();
       hide();
     }
   });
+  // 返回句柄: 宿主销毁输入框时 (标签块编辑/新增) 可一并移除挂到 portal 上的下拉
+  return { list, hide };
 }
 
 

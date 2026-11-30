@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import os
 import random
+import re
 from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
@@ -49,15 +50,19 @@ from utils.image_tools import (
 )
 from utils.logger import logger
 from utils.models import *  # noqa: F401,F403
+from utils.paths import SHARED_LAST_ORIGIN, job_temp_path, shared_temp_path
+from utils.prompt_text import apply_text_section  # noqa: E402 (teXt 段: 仅 v5 系列)
 from utils.variable import (
+    model_supports_transparency,
     return_quality_preset_id,
     return_quality_tags,
     return_skip_cfg_above_sigma,
+    return_tag_hint_code,
     return_uc_preset_id,
     return_undesired_contentc_preset,
 )
 
-image_generator = Generator("https://image.novelai.net/ai/generate-image")
+image_generator = Generator("generate")
 
 # Enhance "Max" 选项 (仅 v5 系列) 的分辨率上限: 宽高乘积不超过 1536 × 2048
 ENHANCE_MAX_SIZE = (1536, 2048)
@@ -93,6 +98,13 @@ def _resize_editor_image(image, size):
     return image if image.size == size else image.resize(size, Image.Resampling.LANCZOS)
 
 
+# V5 系列 (含 "Effort: Medium" 变体): 决定 Max 放大 / 噪声调度 / Vibe 开关等行为
+_V5_MODELS = ("nai-diffusion-5-full", "nai-diffusion-5-full-medium", "nai-diffusion-5-curated")
+
+# "Effort: Medium" 与 V5 Full 字段集合完全一致, 只换 model 字符串
+_MEDIUM_MODEL = "nai-diffusion-5-full-medium"
+
+
 def _enhance_target_size(model: str, amount, width: int, height: int) -> tuple[int, int]:
     """Enhance 的目标分辨率。
 
@@ -102,7 +114,7 @@ def _enhance_target_size(model: str, amount, width: int, height: int) -> tuple[i
     """
     amount = str(amount).strip()
     if amount.lower() == "max":
-        if model in ("nai-diffusion-5-full", "nai-diffusion-5-curated"):
+        if model in _V5_MODELS:
             new_width, new_height = return_max_size(width, height, *ENHANCE_MAX_SIZE)
             logger.info(f"Enhance Max: {return_x64(width)}×{return_x64(height)} → {new_width}×{new_height}")
             return new_width, new_height
@@ -200,11 +212,6 @@ def _crop_rect_from_request(crop, image_size):
     x = _crop_pos(x, -inset, image_w - w + inset)
     y = _crop_pos(y, -inset, image_h - h + inset)
     return x, y, w, h
-
-
-def _expand_max_area(w: int, h: int) -> int:
-    """生成块的面积上限。现在只看面积、不看形状 (保留函数是为了与前端 expandMaxArea 对齐调用点)。"""
-    return CROP_EXPAND_MAX_AREA
 
 
 def _expand_crop_rect(rect, image_size):
@@ -549,7 +556,9 @@ def _build_reference_data(references: list[dict]) -> dict:
         if not Path(ref["path"]).exists():
             logger.warning(f"角色参考图不存在, 已跳过: {ref['path']}")
             continue
-        process_image_by_orientation(ref["path"]).save(image_path := "./outputs/temp_character_reference_image.png")
+        # 按任务隔离: 生图队列每个 Token 一条通道并行, 固定文件名会被别的任务覆盖
+        # (表现为"偶尔发出去的参考图是另一张", 无法复现)
+        process_image_by_orientation(ref["path"]).save(image_path := str(job_temp_path("reference.png")))
         images_cached.append({"cache_secret_key": generate_hash_string(), "data": image_to_base64(image_path)})
         descriptions.append(
             {
@@ -569,13 +578,68 @@ def _build_reference_data(references: list[dict]) -> dict:
     }
 
 
-def _build_vibe_data(vibe: dict | None, model: str) -> tuple[list, list, list]:
-    """vibe 迁移 -> reference_image_multiple / information / strength。"""
+def _emit_preview(frame: dict, index: int, total: int, seed) -> None:
+    """把一步生成的预览帧推给前端 (生图过程可见)。
+
+    frame 形如 {"step": 3, "samp": 0, "image": "data:image/jpeg;base64,...", "total": 28}。
+    事件走 jobs.emit -> broker("job:event") -> SSE, 前端画到输出区的预览框里。
+    中间帧只是预览, 不落盘 (一张成品 1-2MB, 28 帧预览会白占几百 MB)。
+    """
+    try:
+        from utils.jobs import emit_job_event
+
+        emit_job_event(
+            "preview",
+            {
+                "image": frame.get("image"),
+                "step": frame.get("step"),
+                "total": frame.get("total"),
+                "index": index,
+                "count": total,
+                "seed": str(seed),
+            },
+        )
+    except Exception:
+        logger.opt(exception=True).debug("推送生成预览失败堆栈:")
+
+
+def _build_vibe_data(vibe: dict | None, model: str, encode: bool = True) -> tuple[list, list, list]:
+    """vibe 配置 -> reference_image_multiple / information / strength。
+
+    三种来源 (可并存):
+      - vibe.library_ids: vibes 素材库的条目 (新), 缺当前模型编码时现场编码 (每次 2 Anlas)
+      - vibe.staged:      前端暂存的图片 (未入库), 生成时现场编码并落库
+      - vibe.bundle_path: 旧版 .naiv4vibebundle 文件, 顺带导入素材库以便以后按模型复用
+    """
     reference_image_multiple = []
     reference_information_extracted_multiple = []
     reference_strength_multiple = []
     if not vibe:
         return reference_image_multiple, reference_information_extracted_multiple, reference_strength_multiple
+
+    # 新版: 素材库引用 + 暂存图片。
+    # 注意 library_ids 可能是空数组 (只拖了图片、没选库里条目), 所以必须同时看 staged,
+    # 否则暂存图片会被整段跳过 —— 表现为"拖入图片后直接文生图, 既没编码也没用上这张图"。
+    if vibe.get("library_ids") or vibe.get("staged"):
+        from utils.services import vibes as vibes_lib
+
+        resolved = vibes_lib.resolve_for_request(
+            vibe,
+            model,
+            encode=(vibes_lib.encode_via_api if encode else None),
+        )
+        if resolved["pending"]:
+            names = "、".join(str(x.get("name")) for x in resolved["pending"][:3])
+            logger.warning(f"以下 Vibe 没有 {model} 的现成编码, 本次已跳过: {names}")
+        if resolved["images"]:
+            reference_image_multiple.extend(resolved["images"])
+            reference_strength_multiple.extend(resolved["strengths"])
+            reference_information_extracted_multiple.extend(resolved["informations"])
+            return (
+                reference_image_multiple,
+                reference_information_extracted_multiple,
+                reference_strength_multiple,
+            )
 
     if model in ["nai-diffusion-3", "nai-diffusion-furry-3"]:
         for img in vibe.get("images", []):
@@ -616,6 +680,7 @@ def _model_function_map(model: str, kind: str):
     maps = {
         "t2i": {
             "nai-diffusion-5-full": nai5ft2i,  # noqa: F405
+            "nai-diffusion-5-full-medium": nai5mt2i,  # noqa: F405
             "nai-diffusion-5-curated": nai5ct2i,  # noqa: F405
             "nai-diffusion-4-5-full": nai45ft2i,  # noqa: F405
             "nai-diffusion-4-5-curated": nai45ct2i,  # noqa: F405
@@ -626,6 +691,7 @@ def _model_function_map(model: str, kind: str):
         },
         "vibe": {
             "nai-diffusion-5-full": nai5fvibe,  # noqa: F405
+            "nai-diffusion-5-full-medium": nai5mvibe,  # noqa: F405
             "nai-diffusion-5-curated": nai5cvibe,  # noqa: F405
             "nai-diffusion-4-5-full": nai45fvibe,  # noqa: F405
             "nai-diffusion-4-5-curated": nai45cvibe,  # noqa: F405
@@ -636,12 +702,14 @@ def _model_function_map(model: str, kind: str):
         },
         "char": {
             "nai-diffusion-5-full": nai5fchar,  # noqa: F405
+            "nai-diffusion-5-full-medium": nai5mchar,  # noqa: F405
             "nai-diffusion-5-curated": nai5cchar,  # noqa: F405
             "nai-diffusion-4-5-full": nai45fchar,  # noqa: F405
             "nai-diffusion-4-5-curated": nai45cchar,  # noqa: F405
         },
         "i2i": {
             "nai-diffusion-5-full": nai5fi2i,  # noqa: F405
+            "nai-diffusion-5-full-medium": nai5mi2i,  # noqa: F405
             "nai-diffusion-5-curated": nai5ci2i,  # noqa: F405
             "nai-diffusion-4-5-full": nai45fi2i,  # noqa: F405
             "nai-diffusion-4-5-curated": nai45ci2i,  # noqa: F405
@@ -652,6 +720,7 @@ def _model_function_map(model: str, kind: str):
         },
         "infill": {
             "nai-diffusion-5-full": nai5finfill,  # noqa: F405
+            "nai-diffusion-5-full-medium": nai5minfill,  # noqa: F405
             "nai-diffusion-5-curated": nai5cinfill,  # noqa: F405
             "nai-diffusion-4-5-full": nai45finfill,  # noqa: F405
             "nai-diffusion-4-5-curated": nai45cinfill,  # noqa: F405
@@ -667,10 +736,12 @@ def _model_function_map(model: str, kind: str):
 # ---------------------------------------------------------------- 主流程
 
 
-def generate(request: dict) -> tuple[list[str], str]:
+def generate(request: dict, preview: bool = True) -> tuple[list[str], str]:
     """按请求生成一张或多张图片, 返回 (图片路径列表, 结果信息)。
 
     由生图队列 (utils.gen_queue) 调度: 排队 / 并发 / 冷却均由队列管理。
+
+    preview=False 用于"只算账不花钱"的预演 (费用预估接口): 不现场编码 Vibe。
     """
     model = request["model"]
     positive_input = request.get("positive_prompt", "")
@@ -692,6 +763,18 @@ def generate(request: dict) -> tuple[list[str], str]:
     sm = bool(request.get("sm", False))
     sm_dyn = bool(request.get("sm_dyn", False))
     legacy_uc = bool(request.get("legacy_uc", False))
+    # 透明背景开关: 前端已把 "transparent background" 追加进正面提示词 (与官网一致),
+    # 后端只负责把开关写进 tag_hint_transparent_background 并裁剪老模型的 straight_alpha。
+    transparent_bg = bool(request.get("transparent_bg", False))
+
+    # 官网 getModelSupportInfo("nai-diffusion-5-full-medium").fixedSettings:
+    #   steps=14 / sampler=k_euler_ancestral / ucPresetId=heavy, 且 cfgRescale 关闭。
+    # 官网直接隐藏这三项并用固定值发请求, 这里在入口处统一覆盖, 费用预估也走同一份值。
+    if model == _MEDIUM_MODEL:
+        steps = 14
+        sampler = "k_euler_ancestral"
+        undesired_contentc_preset = "Heavy"
+        prompt_guidance_rescale = 0
     ai_choice = bool(request.get("ai_choice", True))
     enhance = request.get("enhance", {}) or {}
     vibe = request.get("vibe") or {}
@@ -702,13 +785,25 @@ def generate(request: dict) -> tuple[list[str], str]:
     os.makedirs("./outputs", exist_ok=True)
     reset_stop()  # 重置本任务的停止信号 (队列多通道并行时各任务独立)
 
+    # 停止请求可能落在"已排上队、通道还没领走"的空档里: 那时队列没有运行中任务,
+    # 停止只能写成全局信号。这里先认领一次, 让它既生效、又不会留到下一个任务头上。
+    if check_stop():
+        logger.warning("本任务在开始前已被叫停, 直接结束!")
+        return [], "已停止生成!"
+
     _type = "text2image"
     image_list: list[str] = []
     use_reference = any(r.get("enabled") and r.get("path") for r in references) and model in [
         "nai-diffusion-4-5-full",
         "nai-diffusion-4-5-curated",
     ]
-    use_vibe = bool(vibe.get("bundle_path")) or any(i.get("path") for i in vibe.get("images", []))
+    use_vibe = (
+        bool(vibe.get("bundle_path"))
+        or bool(vibe.get("library_ids"))
+        # 只拖了图片 (还没入库) 也是 vibe 生成: 要现场编码, 不能退化成文生图
+        or bool(vibe.get("staged"))
+        or any(i.get("path") for i in vibe.get("images", []))
+    )
 
     skipped = 0  # 重试后仍失败的图片数量
 
@@ -721,7 +816,7 @@ def generate(request: dict) -> tuple[list[str], str]:
         _seed = random.randint(1000000000, 9999999999) if seed == "-1" else int(seed)
 
         # 1. 选择模型函数
-        if use_vibe and model not in ["nai-diffusion-5-full", "nai-diffusion-5-curated"]:
+        if use_vibe and model not in _V5_MODELS:
             func = _model_function_map(model, "vibe")
         elif use_reference:
             func = _model_function_map(model, "char")
@@ -738,18 +833,51 @@ def generate(request: dict) -> tuple[list[str], str]:
             else positive_input
         )
 
+        # 透明背景: 官网是**前端**把 ", transparent background" 追加在用户提示词末尾
+        # (随后才拼质量预设), 这里给 API / 插件等不经前端的调用方补上同样的一步;
+        # 前端已经追加过时结尾能匹配到, 不会重复加。
+        if transparent_bg and model_supports_transparency(model):
+            if not re.search(r"(?:transparency|transparent background)\s*$", _positive_input, re.IGNORECASE):
+                _positive_input = (
+                    f"{_positive_input}, transparent background"
+                    if _positive_input.strip()
+                    else "transparent background"
+                )
+
         # 3. 角色与参考数据
         v4_pos, v4_neg, char_prompts = _build_character_data(characters)
+
+        # 官网 Medium 的固定参数下, 负面提示词只取固定的 "heavy" UC 预设:
+        # 用户负面提示词与角色负面都不发送 (实测官网请求体 negative_prompt 恰为 heavy 原文)。
+        if model == _MEDIUM_MODEL:
+            negative_input = ""
+            v4_neg = [{"char_caption": "", "centers": c.get("centers", [{"x": 0.5, "y": 0.5}])} for c in v4_neg]
+            char_prompts = [{**c, "uc": ""} for c in char_prompts]
         ref_data = _build_reference_data(references) if use_reference else None
-        ref_imgs, ref_infos, ref_strengths = _build_vibe_data(vibe, model)
+        ref_imgs, ref_infos, ref_strengths = _build_vibe_data(vibe, model, encode=preview)
 
         # 4. 构建基础 JSON
+        # 正面提示词的拼接顺序 (前面已由前端补上 Transparent BG): furry 前缀 -> 用户输入 -> 质量预设。
+        # teXt 段 (v5 自然语言块) 在**所有**附加内容拼完之后才接入, 保证它永远排在提示词最末尾;
+        # 成对的英文引号内容与用户手写的 teXt 段都在这一步收进这一个 teXt 段 (详见 utils/prompt_text.py)。
+        _prompt_body = format_str(
+            f"{_positive_input}, " + return_quality_tags(model, add_quality_tags)
+            if add_quality_tags != "None"
+            else _positive_input
+        )
+        # 负面提示词 = UC 预设 + 用户负面; 两者拼接时不能留下空的 ", " (Medium 会清空用户负面)
+        _uc_text = return_undesired_contentc_preset(model, undesired_contentc_preset)
+        if undesired_contentc_preset != "None":
+            _negative_prompt = f"{_uc_text}, {negative_input}" if negative_input else _uc_text
+        else:
+            _negative_prompt = negative_input
+
+        # 预先算好预设 id: 请求体与 tag_hint_* 两处都要用, 避免各算一遍导致不一致
+        _uc_preset_id = return_uc_preset_id(model)[undesired_contentc_preset]
+        _qp_preset_id = return_quality_preset_id(model)[add_quality_tags]
+
         json_data = func(
-            _input=format_str(
-                f"{_positive_input}, " + return_quality_tags(model, add_quality_tags)
-                if add_quality_tags != "None"
-                else _positive_input
-            ),
+            _input=apply_text_section(_prompt_body, model),
             params_version=4,
             width=return_x64(width),
             height=return_x64(height),
@@ -757,28 +885,32 @@ def generate(request: dict) -> tuple[list[str], str]:
             sampler=sampler,
             steps=steps,
             n_samples=1,
-            ucPresetId=return_uc_preset_id(model)[undesired_contentc_preset],
-            qualityPresetId=return_quality_preset_id(model)[add_quality_tags],
+            ucPresetId=_uc_preset_id,
+            qualityPresetId=_qp_preset_id,
+            # 官网 tag_hint_* (元数据回显): 数字码始终发; 透明背景仅 transparency 模型且开启时发
+            tag_hint_qt=return_tag_hint_code(_qp_preset_id),
+            tag_hint_uc_preset=return_tag_hint_code(_uc_preset_id),
+            tag_hint_transparent_background=bool(transparent_bg and model_supports_transparency(model)),
             autoSmea=False,
             dynamic_thresholding=decrisp if model in ["nai-diffusion-3", "nai-diffusion-furry-3"] else False,
             controlnet_strength=1,
             legacy=False,
             add_original_image=True,
             cfg_rescale=prompt_guidance_rescale,
-            noise_schedule="karras" if model in ["nai-diffusion-5-full", "nai-diffusion-5-curated"] else noise_schedule,
+            noise_schedule="karras" if model in _V5_MODELS else noise_schedule,
             legacy_v3_extend=False,
-            skip_cfg_above_sigma=(return_skip_cfg_above_sigma(model) if variety else None),
+            # Variety+: 官网会把基准 sigma 乘上分辨率系数后再发 (详见 return_skip_cfg_above_sigma)。
+            # 这里先按面板分辨率算; 后面裁剪重绘 / Enhance 会改写 width/height, 那两处再重算一次。
+            skip_cfg_above_sigma=(
+                return_skip_cfg_above_sigma(model, return_x64(width), return_x64(height)) if variety else None
+            ),
             use_coords=not ai_choice,
             normalize_reference_strength_multiple=vibe.get("normalize", True),
             inpaintImg2ImgStrength=1,
             use_order=True,
             legacy_uc=legacy_uc if model in ["nai-diffusion-4-full", "nai-diffusion-4-curated-preview"] else False,
             seed=_seed,
-            negative_prompt=format_str(
-                return_undesired_contentc_preset(model, undesired_contentc_preset) + f", {negative_input}"
-                if undesired_contentc_preset != "None"
-                else negative_input
-            ),
+            negative_prompt=format_str(_negative_prompt),
             deliberate_euler_ancestral_bug=False,
             prefer_brownian=True,
             use_new_shared_trial=True,
@@ -809,9 +941,22 @@ def generate(request: dict) -> tuple[list[str], str]:
         inpaint_inputs = _prepare_inpaint_inputs(inpaint, width, height)
         if inpaint_inputs:
             inpaint_image, inpaint_mask, inpaint_composite, crop_ctx = inpaint_inputs
-            inpaint_image.save(image_path := "./outputs/temp_inpaint_image.png")
-            inpaint_mask.save(mask_path := "./outputs/temp_inpaint_mask.png")
-            inpaint_composite.save(composite_path := "./outputs/temp_inpaint_composite.png")
+            # 中间产物不再先落盘再读回来。
+            #
+            # 原先是: 三张图各 save() 一次 PNG (1536x2048 单张 ~200ms + 数 MB 写盘) ->
+            # 随后 resize_image()/change_the_mask_color() 又把它们读回来再存一遍 ->
+            # 最后 image_to_base64() 再 open 一次。整条链路对同一批像素做了 3~4 次
+            # 全尺寸编解码, 纯属白烧 CPU 与磁盘。
+            #
+            # 现在这三张图在内存里直接走完 resize / 蒙版映射 / base64, 只有**确实需要
+            # 文件路径**的地方 (is_fully_transparent / ensure_mask_grid / change_the_mask_color
+            # 这些接受路径的辅助函数) 才临时落一份 —— 但仍然复用同一个任务目录里的文件,
+            # 不会与其它任务冲突。
+            image_path = str(job_temp_path("inpaint_image.png"))
+            mask_path = str(job_temp_path("inpaint_mask.png"))
+            composite_path = str(job_temp_path("inpaint_composite.png"))
+            inpaint_image.save(image_path)  # 仅供下面的 image_to_base64 / 裁剪贴回复用
+            inpaint_mask.save(mask_path)  # 供 is_fully_transparent / 蒙版后处理读取
 
             if crop_ctx:
                 # 裁剪重绘: 送入模型的就是生成块 (选框自动外扩出来的那块), 生成分辨率跟着它走
@@ -819,6 +964,9 @@ def generate(request: dict) -> tuple[list[str], str]:
                 gen_w, gen_h = crop_ctx["gen"]
                 json_data["parameters"]["width"] = gen_w
                 json_data["parameters"]["height"] = gen_h
+                # Variety+ 的 sigma 是按分辨率算的, 分辨率换了必须重算, 否则发出去的还是面板尺寸对应的值
+                if variety and "skip_cfg_above_sigma" in json_data["parameters"]:
+                    json_data["parameters"]["skip_cfg_above_sigma"] = return_skip_cfg_above_sigma(model, gen_w, gen_h)
 
             if is_fully_transparent(mask_path):
                 func = _model_function_map(model, "i2i")
@@ -853,16 +1001,24 @@ def generate(request: dict) -> tuple[list[str], str]:
             json_data = func(json_data, **image_kwargs)
 
         # 6. 保存请求并生成 (wildcards 只解析一次, 重试沿用同一份请求)
-        with open("./outputs/temp_last_origin.json", "w", encoding="utf-8") as f:
+        # 本次请求的原始体: **必须放在共享位置**, 不能按任务隔离。
+        # 推文生图插件读的正是"最近一次生成请求", 而它自己从不写这个文件 ——
+        # 按 job_id 隔离后它永远读不到 (见 utils/paths.py 的说明)。
+        with open(shared_temp_path(SHARED_LAST_ORIGIN), "w", encoding="utf-8") as f:
             json.dump(json_data, f, ensure_ascii=False, indent=4)
 
         try:
             resolved_json = find_and_replace_wildcards_from_dict(json_data)
-            image_data = _generate_with_retry(image_generator, resolved_json, f"第 {i + 1} 张")
+            image_data = _generate_with_retry(
+                image_generator,
+                resolved_json,
+                f"第 {i + 1} 张",
+                on_frame=lambda frame: _emit_preview(frame, i + 1, quantity, _seed),
+            )
             if crop_ctx:
                 # 裁剪重绘: 模型返回的只是裁剪块, 先原样落地保留 NovelAI 元数据,
                 # 贴回原图后按正常命名重新写盘, 再把元数据搬过去 (PNG 隐写 + EXIF tEXt)
-                crop_raw_path = "./outputs/temp_inpaint_crop.png"
+                crop_raw_path = str(job_temp_path("inpaint_crop.png"))
                 with open(crop_raw_path, "wb") as f:
                     f.write(image_data)
                 buffer = BytesIO()
@@ -894,7 +1050,7 @@ def generate(request: dict) -> tuple[list[str], str]:
                     deepcopy(base_json),
                     strength=strength_map.get(magnitude, 0.5),
                     noise=0,
-                    image=image_to_base64(resize_image(path, output_path="./outputs/temp_enhance_resized.png")),
+                    image=image_to_base64(resize_image(path, output_path=str(job_temp_path("enhance_resized.png")))),
                     extra_noise_seed=_seed,
                     color_correct=False,
                 )
@@ -903,6 +1059,11 @@ def generate(request: dict) -> tuple[list[str], str]:
                 json_data["parameters"]["extra_noise_seed"] = _seed
                 json_data["parameters"]["width"] = new_width
                 json_data["parameters"]["height"] = new_height
+                # Variety+ 的 sigma 是按分辨率算的; Enhance 换了尺寸, 值也要跟着换
+                if variety and "skip_cfg_above_sigma" in json_data["parameters"]:
+                    json_data["parameters"]["skip_cfg_above_sigma"] = return_skip_cfg_above_sigma(
+                        model, new_width, new_height
+                    )
                 # 模型与 action 必须是一对合法组合 (尤其别把上一步重绘的 -inpainting 带进来) —— 见 base_json
                 logger.info(f"Enhance 请求: {json_data['model']} / {json_data['action']} -> {new_width}×{new_height}")
                 try:

@@ -1,7 +1,7 @@
 // ============================================================
 // 配置设置视图
 // ============================================================
-import { $, el, clear, toast, confirmDialog, sliderRow, refreshSuggestFormatPref } from "../ui.js";
+import { $, el, clear, toast, confirmDialog, sliderRow } from "../ui.js";
 import { post, get, waitBackendBack } from "../api.js";
 import { onViewLeave } from "../viewLifecycle.js";
 
@@ -132,13 +132,32 @@ export async function render(container, ctx) {
     grid.append(f);
   }
   tf("🌐 代理地址", "proxy", "text", "本地代理格式: http://127.0.0.1:xxx");
+  // 服务地址: 留空 = NovelAI 官方; 填第三方站点 (中转站) 即切换到该站点。
+  // 端点由后端 utils/api_endpoint.py 从这一个地址推导 (支持裸域名 / 带 /v1 / 完整生成地址)。
+  // 排版: 一句短的放在标签右侧 (span.hint, 与 tf 的提示同款小字),
+  // 三种写法的长说明仍放输入框下方 —— 两行都塞右侧会把标签行挤爆。
+  {
+    const input = el("input", { type: "text", value: settings.base_url ?? "" });
+    const f = el("div", { class: "field" }, [
+      // 与其它字段一致: 说明用 span.hint 跟在标题右侧 (小字, 见 .field > label .hint)
+      el("label", {}, [
+        document.createTextNode("🛰️ 服务地址"),
+        el("span", { class: "hint", text: "留空 = NovelAI 官方; 填中转站地址 (如 https://api.example.com) 即切换到第三方站点" }),
+      ]),
+      input,
+      el("div", { class: "muted", text: "支持三种写法: 裸域名 / 带 /v1 / 完整生成地址; 中转站不按 Anlas 计费, 生成按钮只显示张数" }),
+    ]);
+    fields.base_url = input;
+    otherFields.push(f);
+    grid.append(f);
+  }
   tf("📁 自定义路径", "custom_path", "text", "支持 <类型> <日期> <种子> <随机字符> <编号>");
   tf("🔢 端口号", "port", "number", "理论范围 1 - 65535");
   cf("🔊 启动提示音", "start_sound");
   cf("🎉 完成提示音", "finish_sound");
   cf("🔄 启动时检查更新", "check_update");
   cf("📝 格式化输入", "format_input", "删除多余空格和逗号或添加缺少的空格和逗号");
-  cf("✨ 补全时格式化", "suggest_format", "在提示词输入框选择补全候选时整理格式 (关闭后只替换当前标签, 不改动其余文字)");
+  cf("🖼️ 使用新版生图界面", "use_new_gen_ui", "输出图片占右侧五分之三, 生图模型 / 提示词 / 参数设置占左侧五分之二; 保存后刷新页面生效 (不勾选保持原有界面)");
   cf("⚡ 跳过剩余点数/用量计算", "skip_inquire_anlas");
   sf("🪫 剩余用量提醒%", "anlas_remind_percent", -1, 100, 1, "某 Token 剩余用量小于等于该值时发送一次提醒 (-1 为关闭); 配置了 SMTP 发邮件, 未配置则在右上角弹通知");
   cf("🚭 用量为空时跳过 nai5 任务", "skip_nai5_no_usage", "NAI5 系列模型任务不分配给剩余用量为 0 的 Token (即使空闲); 全部 Token 无用量时跳过任务并提示");
@@ -206,13 +225,19 @@ export async function render(container, ctx) {
         return;
       }
       toast(res.message, "success");
-      try { refreshSuggestFormatPref(); } catch { /* 未接入补全时忽略 */ }
       // 检测端口 / 隐藏终端变更, 额外提示重启事项
       if (res.port_changed) {
         toast("端口修改需重启后重新绑定", "warning", 6000);
       }
       if (res.hide_terminal_changed) {
         toast("隐藏/显示终端启动需关闭程序后重新启动", "warning", 6000);
+      }
+      if (res.gen_ui_changed) {
+        toast("🖼️ 生图界面样式已切换, 刷新页面 (或重启) 后生效", "warning", 6000);
+      }
+      // 服务地址切换: 端点实时求值, 保存后请求立即改发该站点 (不必重启)
+      if (res.base_url_changed) {
+        toast(fields.base_url.value.trim() ? "🛰️ 服务地址已切换, 之后的请求将发往该站点" : "🛰️ 已恢复 NovelAI 官方地址", "info", 6000);
       }
       // 共享链接切换: 保存成功后切换其它配置的显隐, 并按方向自动跳转对应链接
       // (跳转即整页刷新, 后端已重载插件, 插件商店等变动随之生效)

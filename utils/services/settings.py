@@ -81,9 +81,9 @@ def save_settings(data: dict) -> dict:
     """保存配置: 立即生效, 返回变更标志供前端提示 (端口 / 隐藏终端等需注意的重启事项)。"""
     # 规范化: 空字符串转 None (可选字段)
     normalized = dict(data)
-    for key in ("token", "proxy", "custom_path", "smtp_mail", "smtp_token"):
+    for key in ("token", "proxy", "base_url", "custom_path", "smtp_mail", "smtp_token"):
         if key in normalized and normalized[key] in (None, ""):
-            normalized[key] = None if key in ("proxy", "token", "smtp_mail", "smtp_token") else ""
+            normalized[key] = None if key in ("proxy", "token", "base_url", "smtp_mail", "smtp_token") else ""
     for key in ("cool_time", "port", "smtp_num", "anlas_remind_percent"):
         try:
             normalized[key] = int(normalized.get(key, 0))
@@ -96,18 +96,32 @@ def save_settings(data: dict) -> dict:
         except (TypeError, ValueError):
             normalized["anlas_remind_percent"] = -1
 
+    if normalized.get("base_url"):
+        from utils.api_endpoint import EndpointError, resolve_endpoints
+
+        try:
+            resolve_endpoints(normalized["base_url"])
+        except EndpointError as e:
+            raise ValueError(f"服务地址无效: {e}") from e
+
     _normalize_tokens(normalized)
 
+    old_base_url = getattr(env, "base_url", None)
     old_hide_terminal = env.hide_terminal
     old_port = str(env.port)
     old_share = bool(env.share)
     old_disable_all_plugins = bool(env.disable_all_plugins)
+    old_use_new_gen_ui = bool(env.use_new_gen_ui)
     env.update(normalized)
 
     # 检测配置变更
     port_changed = str(normalized.get("port")) != old_port
     hide_terminal_changed = bool(normalized.get("hide_terminal")) != bool(old_hide_terminal)
     share_changed = bool(normalized.get("share")) != old_share
+    # 生图界面样式: 只影响前端布局, 保存后刷新页面才生效, 前端据此给出提示
+    gen_ui_changed = bool(normalized.get("use_new_gen_ui")) != old_use_new_gen_ui
+    # 服务地址切换: 端点每次请求实时求值, 保存即生效 (无需重启), 前端给出"请求已改发往该站点"的提示
+    base_url_changed = "base_url" in normalized and (normalized.get("base_url") or None) != (old_base_url or None)
     # 插件相关配置变化时, 才需要重载插件 (避免普通设置保存也触发插件重载)
     plugins_changed = (
         bool(normalized.get("share")) != old_share
@@ -172,4 +186,6 @@ def save_settings(data: dict) -> dict:
         "port_changed": port_changed,
         "hide_terminal_changed": hide_terminal_changed,
         "share_changed": share_changed,
+        "gen_ui_changed": gen_ui_changed,
+        "base_url_changed": base_url_changed,
     }
