@@ -736,6 +736,63 @@ const NO_SEP_AFTER = /^\s*[,，\n)\]}>:]/;
 /** 左邻是开括号或权重冒号: 光标在结构内部 (如 "((best|:1.2))"), 也不能乱加逗号 */
 const NO_SEP_BEFORE = /[(（[\[{<:]\s*$/;
 
+// ---------------- 「补全时整理」开关 ----------------
+
+let _suggestFmtPref = null; // null=未读取, undefined=读取中, true/false=已确定
+
+/** 预取「补全时整理」开关 (设置页保存后调用本函数刷新缓存)。取不到时按开启处理。 */
+export function refreshSuggestFormatPref() {
+  _suggestFmtPref = undefined;
+  import("./api.js")
+    .then(({ get }) => get("/api/settings"))
+    .then((s) => { _suggestFmtPref = s?.suggest_format !== false; })
+    .catch(() => { _suggestFmtPref = true; });
+}
+
+/** 当前开关值; 缓存未就绪时同步返回 true (与后端默认值一致) */
+export function suggestFormatEnabled() {
+  if (_suggestFmtPref === null) refreshSuggestFormatPref();
+  return _suggestFmtPref === undefined || _suggestFmtPref === null ? true : _suggestFmtPref;
+}
+
+/** 行内整理: 与后端 helpers._clean_line 逐字符同规则 (逗号簇归一为 ", "、连续空格压一个、去首尾空白)。
+ *  两边必须一致 —— 否则前端显示的文本与真正发出去的提示词不同。 */
+function cleanLine(line) {
+  return String(line)
+    .replace(/[,\s]*,[,\s]*/g, ", ")
+    .replace(/ +/g, " ")
+    .trim();
+}
+
+/** 只整理 [patchStart, patchEnd) 所在的那一行, 其余行原样保留 (换行符一个不动)。
+ *  光标落在新插入内容之后: 先在整理后的行里按"离原插入位最近"的那次出现定位,
+ *  找不到就退到行尾 —— 比硬算列号稳 (清理会改变行内长度)。
+ *  @returns {{value: string, caret: number}}
+ */
+function cleanLineAround(value, patchStart, patchEnd, inserted) {
+  const lineStart = value.lastIndexOf("\n", patchStart - 1) + 1;
+  let lineEnd = value.indexOf("\n", patchEnd);
+  if (lineEnd < 0) lineEnd = value.length;
+
+  const raw = value.slice(lineStart, lineEnd);
+  const cleaned = cleanLine(raw);
+  const nextValue = value.slice(0, lineStart) + cleaned + value.slice(lineEnd);
+
+  // 原插入点在行内的列号, 用来在整理后的行里挑"最近的那次命中"
+  const approx = Math.max(0, patchStart - lineStart);
+  let best = -1;
+  let bestDist = Infinity;
+  for (let from = 0; ; ) {
+    const hit = cleaned.indexOf(inserted, from);
+    if (hit < 0) break;
+    const dist = Math.abs(hit - approx);
+    if (dist < bestDist) { best = hit; bestDist = dist; }
+    from = hit + 1;
+  }
+  const caret = best < 0 ? lineStart + cleaned.length : lineStart + best + inserted.length;
+  return { value: nextValue, caret };
+}
+
 export function insertSuggestion(el, suggestion, opts = {}) {
   const tag = String(suggestion || "").split(",")[0].trim();
   if (!tag) return;
@@ -749,8 +806,18 @@ export function insertSuggestion(el, suggestion, opts = {}) {
     if (!after) sep = NO_SEP_BEFORE.test(before) ? "" : ", ";   // 文末: 补逗号 (权重内部除外)
     else if (!NO_SEP_AFTER.test(after) && !NO_SEP_BEFORE.test(before)) sep = ", ";
   }
-  el.value = before + tag + sep + after;
-  const caret = start + tag.length + sep.length;
+  let nextValue = before + tag + sep + after;
+  let caret = start + tag.length + sep.length;
+
+  // 「补全时整理」: 只整理光标所在的那一行 —— 用户手动分的行是刻意的分组, 别动。
+  // 单标签输入框 (opts.comma === false, 如双击编辑某个标签) 不整理: 那里是精确值。
+  if (opts.comma !== false && suggestFormatEnabled()) {
+    const res = cleanLineAround(nextValue, start, caret, tag + sep);
+    nextValue = res.value;
+    caret = res.caret;
+  }
+
+  el.value = nextValue;
   try { el.setSelectionRange(caret, caret); } catch { /* 少数控件不支持选区 */ }
   // 标记这次 input 来自"选择候选": 补全自己不要再立刻查一轮 (否则选完又弹出来)
   el.dataset.suggestSkip = "1";

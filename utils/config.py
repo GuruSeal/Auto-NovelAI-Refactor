@@ -74,6 +74,13 @@ DEFAULTS: dict[str, Any] = {
     "anlas_remind_percent": 1,
     "skip_nai5_no_usage": False,
     "format_input": True,
+    # 提示词补全: 选中候选时顺手整理"光标所在那一行"(多余空格 / 重复逗号归一),
+    # 其它行原样不动。关掉则只替换当前标签, 一个字符都不多改。
+    "suggest_format": True,
+    # 生成过程预览: 开启后走流式端点 (/ai/generate-image-stream), 每步回一帧中间图。
+    # 默认关闭 —— 只要最终成品; 关掉也避开了 SSE 长连接被本地代理掐断的问题
+    # (表现为 SSLEOFError: EOF occurred in violation of protocol)。
+    "stream_preview": False,
     # 界面: 是否使用新版生图界面 (左侧 2/5 放生图模型 / 提示词 / 参数设置, 右侧 3/5 放输出图片)。
     # 默认开启; 关掉则回到原有的上下 + 左右两栏界面。切换后刷新页面生效。
     "use_new_gen_ui": True,
@@ -96,6 +103,8 @@ _BOOL_KEYS = {
     "skip_inquire_anlas",
     "skip_nai5_no_usage",
     "format_input",
+    "suggest_format",
+    "stream_preview",
     "use_new_gen_ui",
     "remove_nsfw",
 }

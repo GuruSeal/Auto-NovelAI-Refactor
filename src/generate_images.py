@@ -1030,7 +1030,13 @@ def generate(request: dict, preview: bool = True) -> tuple[list[str], str]:
                 image_generator,
                 resolved_json,
                 f"第 {i + 1} 张",
-                on_frame=lambda frame: _emit_preview(frame, i + 1, quantity, _seed),
+                # 过程预览默认关闭: 只要最终成品。开着才传 on_frame -> 走流式端点,
+                # 每步回一帧 (v5 步骤多时刷得很凶), 且长连接更容易被本地代理掐断。
+                on_frame=(
+                    (lambda frame: _emit_preview(frame, i + 1, quantity, _seed))
+                    if env.stream_preview
+                    else None
+                ),
             )
             if crop_ctx:
                 # 裁剪重绘: 模型返回的只是裁剪块, 先原样落地保留 NovelAI 元数据,

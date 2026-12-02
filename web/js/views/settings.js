@@ -1,7 +1,7 @@
 // ============================================================
 // 配置设置视图
 // ============================================================
-import { $, el, clear, toast, confirmDialog, sliderRow } from "../ui.js";
+import { $, el, clear, toast, confirmDialog, sliderRow, refreshSuggestFormatPref } from "../ui.js";
 import { post, get, waitBackendBack } from "../api.js";
 import { onViewLeave } from "../viewLifecycle.js";
 
@@ -157,6 +157,8 @@ export async function render(container, ctx) {
   cf("🎉 完成提示音", "finish_sound");
   cf("🔄 启动时检查更新", "check_update");
   cf("📝 格式化输入", "format_input", "删除多余空格和逗号或添加缺少的空格和逗号");
+  cf("✨ 补全时整理当前行", "suggest_format", "在提示词框选中补全候选时, 顺手整理它所在的那一行 (多余空格 / 重复逗号归一), 其它行不动; 不勾选则只替换标签");
+  cf("🎬 生成过程预览", "stream_preview", "生成时逐步骤显示中间图 (走流式接口); 不勾选只拿最终成品, 更快也更不容易被本地代理掐断");
   cf("🖼️ 使用新版生图界面", "use_new_gen_ui", "输出图片占右侧五分之三, 生图模型 / 提示词 / 参数设置占左侧五分之二; 保存后刷新页面生效 (不勾选保持原有界面)");
   cf("⚡ 跳过剩余点数/用量计算", "skip_inquire_anlas");
   sf("🪫 剩余用量提醒%", "anlas_remind_percent", -1, 100, 1, "某 Token 剩余用量小于等于该值时发送一次提醒 (-1 为关闭); 配置了 SMTP 发邮件, 未配置则在右上角弹通知");
@@ -225,6 +227,8 @@ export async function render(container, ctx) {
         return;
       }
       toast(res.message, "success");
+      // 「补全时整理」开关即时生效: 刷新补全模块的缓存值
+      try { refreshSuggestFormatPref(); } catch { /* 补全未接入时忽略 */ }
       // 检测端口 / 隐藏终端变更, 额外提示重启事项
       if (res.port_changed) {
         toast("端口修改需重启后重新绑定", "warning", 6000);
